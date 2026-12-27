@@ -1,7 +1,7 @@
 // Host-side logic tests for PiPedal Stomp. Build + run: make -C test
 //
 // Compiles the real src/main.c against mock SDK headers (test/stubs) and fake
-// UI / flash / LCD functions defined below, then scripts footswitch presses,
+// UI / flash / LCD functions defined below, then scripts button presses,
 // ADC readings and time to check behaviour without any hardware.
 
 #include <stdio.h>
@@ -13,7 +13,8 @@
 
 // ---------------- mocks ----------------
 uint32_t mock_ms = 1000; bool mock_pin_low[48]; bool mock_mounted = true;
-uint16_t mock_adc[4] = { 40, 40, 40, 40 }; unsigned mock_adc_sel;
+bool mock_pin_out[48], mock_pin_level[48];
+uint16_t mock_adc[4] = { 4050, 4050, 4050, 4050 }; unsigned mock_adc_sel;
 int mock_boot_called, mock_boot_pin, mock_boot_active_low;
 void (*mock_hook)(void);
 
@@ -56,7 +57,7 @@ void lcd_init(void) {}
 void lcd_push(void) {}
 void lcd_backlight(uint8_t p) { (void)p; }
 
-// Flash fakes: one heel/toe slot per pedal.
+// Flash fakes: one heel/toe slot per knob.
 static bool flash_valid[4]; static uint16_t flash_heel[4], flash_toe[4]; static int flash_writes;
 bool settings_load_exp(int p, uint16_t *h, uint16_t *t) {
     if (p < 0 || p >= 4 || !flash_valid[p]) return false;
@@ -69,11 +70,14 @@ bool settings_save_exp(int p, uint16_t h, uint16_t t) {
 // ---------------- helpers ----------------
 static int fails;
 #define SW(i) SWITCHES[i].gpio
-#define PREV (NSW - 2)
-#define NEXT (NSW - 1)
+// Board order: S7 is NEXT, S8 is PREV (test_board_pinout checks the roles).
+#define NEXT (NSW - 2)
+#define PREV (NSW - 1)
+#define ADC_CH(p) (EXPRESSION[p].gpio - ADC_BASE_PIN)
 
 static void step_to(uint32_t t) {
-    while (mock_ms < t) { mock_ms++; switches_service(mock_ms); expression_service(mock_ms); }
+    while (mock_ms < t) { mock_ms++; switches_service(mock_ms); expression_service(mock_ms);
+                           led_service(mock_ms, mock_mounted); }
 }
 static void check(const char *name, bool ok, const char *got, const char *want) {
     printf("%-46s %s\n", name, ok ? "PASS" : "FAIL");
@@ -92,7 +96,9 @@ static int expected_cc_for(int adc, int lo, int hi, bool inv) {
     return inv ? 127 - v : v;
 }
 static int expected_cc_p(int pedal, int adc) {                // uncalibrated (fallback range)
-    return expected_cc_for(adc, EXP_MIN, EXP_MAX, EXPRESSION[pedal].invert);
+    const bool falls = EXP_RAW_LEFT > EXP_RAW_RIGHT;          // reading drops as the knob turns right
+    return expected_cc_for(adc, falls ? EXP_RAW_RIGHT : EXP_RAW_LEFT, falls ? EXP_RAW_LEFT : EXP_RAW_RIGHT,
+                           falls ^ EXPRESSION[pedal].invert);
 }
 static int expected_cc(int adc) { return expected_cc_p(0, adc); }
 // Value of the last CC `ctl` in the MIDI log, -1 if it was never sent.
@@ -103,14 +109,14 @@ static int last_cc_of(int ctl) {
         if (p == log_buf || p[-1] == ' ') v = atoi(p + strlen(key));
     return v;
 }
-static int last_cc(void) { return last_cc_of(EXPRESSION[0].cc); }    // first pedal's
+static int last_cc(void) { return last_cc_of(EXPRESSION[0].cc); }    // first knob's
 
 // Scripted input timeline for the calibration flow (runs inside sleep_ms).
-// `ch` is the ADC channel `adc` applies to (0 = first pedal).
+// `ch` is the ADC channel `adc` applies to (ADC_CH(p) for knob p).
 typedef struct { uint32_t at; int pin; bool low; int adc; int ch; } cue_t;
 #define RELEASE(at, pin)  { at, pin, false, -1, 0 }
 #define TAP(at, pin)      { at, pin, true, -1, 0 }, RELEASE((at) + 100, pin)
-#define PEDAL(at, ch, v)  { at, -1, false, v, ch }      // move pedal `ch` to raw count v
+#define KNOB(at, ch, v)  { at, -1, false, v, ch }      // move knob on channel `ch` to raw count v
 static const cue_t *cues; static int ncues, cue_i; static uint32_t cue_t0;
 static void cue_hook(void) {
     while (cue_i < ncues && mock_ms - cue_t0 >= cues[cue_i].at) {
@@ -134,7 +140,7 @@ static void run_cal_script(const cue_t *script, int n) {
     memset(mock_pin_low, 0, sizeof mock_pin_low);
 }
 
-// After setup: rock pedal p to its heel, toe and middle readings and check what
+// After setup: turn knob p to its heel, toe and middle readings and check what
 // it sends. Heel must give 0 and toe 127 whichever way round the pot is wired.
 static void check_range(const char *name, int p, int heel, int toe) {
     const int ch = EXPRESSION[p].gpio - ADC_BASE_PIN, ctl = EXPRESSION[p].cc;
@@ -151,9 +157,38 @@ static void check_range(const char *name, int p, int heel, int toe) {
     log_buf[0] = 0;
 }
 
+// "ON60@1234 OFF60@1234 ": what a tap (or a fired hold) puts on the wire at time t.
+static const char *note_pair(int note, uint32_t t) {
+    static char b[64]; snprintf(b, sizeof b, "ON%d@%u OFF%d@%u ", note, t, note, t); return b;
+}
+
 // ---------------- tests ----------------
+// config.h against PiPedal Stomp Box PCB Rev 1.0: the netlist in PCB1.PcbDoc,
+// and the button labels on its silkscreen. Update this table with the board.
+static void test_board_pinout(void) {
+    static const struct { const char *ref; uint8_t gpio; sw_role_t role; } buttons[] = {
+        { "S1", 2, ROLE_SNAPSHOT }, { "S2", 3, ROLE_SNAPSHOT }, { "S3", 4, ROLE_SNAPSHOT },
+        { "S4", 5, ROLE_SNAPSHOT }, { "S5", 6, ROLE_SNAPSHOT }, { "S6", 7, ROLE_SNAPSHOT },
+        { "S7", 14, ROLE_NEXT },    { "S8", 15, ROLE_PREV },
+    };
+    static const uint8_t knobs[] = { 27, 26 };                // R1 (left), R3 (right)
+    bool ok = NSW == sizeof buttons / sizeof buttons[0];
+    for (size_t i = 0; ok && i < NSW; i++)
+        if (SWITCHES[i].gpio != buttons[i].gpio || SWITCHES[i].role != buttons[i].role) {
+            printf("   %s: config.h has GP%u, board has GP%u (or its role differs)\n",
+                   buttons[i].ref, SWITCHES[i].gpio, buttons[i].gpio);
+            ok = false;
+        }
+    check("Board Rev 1.0: buttons S1-S8, left to right", ok, NULL, NULL);
+    check("Board Rev 1.0: left knob GP27, right knob GP26",
+          NEXP == 2 && EXPRESSION[0].gpio == knobs[0] && EXPRESSION[1].gpio == knobs[1], NULL, NULL);
+    check("Board Rev 1.0: LED on GP18", LED_GPIO == 18, NULL, NULL);
+}
+
 int main(void) {
     char w[256];
+
+    test_board_pinout();
 
     // Boot combos
     mock_pin_low[SW(0)] = mock_pin_low[SW(NSW - 1)] = true;
@@ -166,7 +201,7 @@ int main(void) {
     check("No combo held -> normal boot", !mock_boot_called && cal_log[0] == 0, NULL, NULL);
     expression_init(); exp_last_at = 0; step_to(mock_ms + 10); log_buf[0] = 0;
 
-    // Footswitches + what the screen is told
+    // Buttons + what the screen is told
     uint32_t t0 = mock_ms;
     step_to(t0 + 100); mock_pin_low[SW(0)] = true;
     step_to(t0 + 103); mock_pin_low[SW(0)] = false;        // bounce
@@ -175,146 +210,170 @@ int main(void) {
     check("Pressed mask reaches the screen", ui_pressed == 1u, NULL, NULL);
     step_to(t0 + 300); mock_pin_low[SW(0)] = false;
     step_to(t0 + 400);
-    snprintf(w, sizeof w, "ON60@%u OFF60@%u ", t0 + 101, t0 + 301);
-    expect("Momentary: instant on, bounce ignored, off", w);
+    if (SWITCHES[0].hold_note) {                           // has a hold action: the tap fires at release
+        snprintf(w, sizeof w, "%s", note_pair(SWITCHES[0].note, t0 + 301));
+        expect("Tap: bounce ignored, one note at release", w);
+    } else {
+        snprintf(w, sizeof w, "ON%u@%u OFF%u@%u ", SWITCHES[0].note, t0 + 101, SWITCHES[0].note, t0 + 301);
+        expect("Momentary: instant on, bounce ignored, off", w);
+    }
     check("Screen: one snapshot event, no bounce dupes", strcmp(ui_log, "sw0 ") == 0, ui_log, "sw0 ");
     ui_log[0] = 0;
 
     t0 = mock_ms; mock_pin_low[SW(PREV)] = true; step_to(t0 + 200); mock_pin_low[SW(PREV)] = false; step_to(t0 + 300);
-    snprintf(w, sizeof w, "ON70@%u OFF70@%u ", t0 + 201, t0 + 201);
-    expect("Tap (200 ms) on Prev -> note 70 at release", w);
+    expect("Tap (200 ms) on Prev -> its note at release", note_pair(SWITCHES[PREV].note, t0 + 201));
 
     t0 = mock_ms; mock_pin_low[SW(NEXT)] = true; step_to(t0 + 900); mock_pin_low[SW(NEXT)] = false; step_to(t0 + 1000);
-    snprintf(w, sizeof w, "ON73@%u OFF73@%u ", t0 + 601, t0 + 601);   // press seen at t0+1, +600
-    expect("Hold (900 ms) on Next -> note 73 at 600 ms", w);
+    expect("Hold (900 ms) on Next -> hold note at 600 ms",
+           note_pair(SWITCHES[NEXT].hold_note, t0 + 601));     // press seen at t0+1, +600
 
     t0 = mock_ms; mock_pin_low[SW(NEXT)] = true; step_to(t0 + 595); mock_pin_low[SW(NEXT)] = false; step_to(t0 + 700);
-    snprintf(w, sizeof w, "ON71@%u OFF71@%u ", t0 + 596, t0 + 596);
-    expect("Just-under-hold (595 ms) still counts as tap", w);
+    expect("Just-under-hold (595 ms) still counts as tap", note_pair(SWITCHES[NEXT].note, t0 + 596));
     snprintf(w, sizeof w, "sw%d sw%d:hold sw%d ", (int)PREV, (int)NEXT, (int)NEXT);
     check("Screen: tap / hold / tap events in order", strcmp(ui_log, w) == 0, ui_log, w);
     ui_log[0] = 0;
 
-    // Expression
-    mock_adc[0] = 2100; step_to(mock_ms + 300);
+    // Knobs
+    const int CH1 = ADC_CH(0), CH2 = ADC_CH(1);
+    mock_adc[CH1] = 2100; step_to(mock_ms + 300);
     { int want = expected_cc(2100), got = last_cc(); char g[96];
       snprintf(g, sizeof g, "final %d, true %d, screen %d", got, want, ui_exp[0]);
       check("Mid-travel rests on TRUE value (settle)", got == want && ui_exp[0] == want, g, NULL); log_buf[0] = 0; }
-    for (int i = 0; i < 100; i++) { mock_adc[0] = (i & 1) ? 2200 : 2000; step_to(mock_ms + 4); }
+    for (int i = 0; i < 100; i++) { mock_adc[CH1] = (i & 1) ? 2200 : 2000; step_to(mock_ms + 4); }
     expect("Heavy noise flicker (+-100 counts) -> no CCs", "");
-    mock_adc[0] = 2100; step_to(mock_ms + 300); log_buf[0] = 0;
-    { char want[128] = ""; for (int k = 1; k <= 4; k++) { int a = 2100 + k * 32; mock_adc[0] = a; step_to(mock_ms + 100);
-        char t[16]; snprintf(t, sizeof t, "CC11=%d ", expected_cc(a)); strcat(want, t); }
+    mock_adc[CH1] = 2100; step_to(mock_ms + 300); log_buf[0] = 0;
+    { char want[128] = ""; for (int k = 1; k <= 4; k++) { int a = 2100 + k * 32; mock_adc[CH1] = a; step_to(mock_ms + 100);
+        char t[16]; snprintf(t, sizeof t, "CC%d=%d ", EXPRESSION[0].cc, expected_cc(a)); strcat(want, t); }
       check("Slow creep: every 1-step move reported", strcmp(log_buf, want) == 0, log_buf, want); log_buf[0] = 0; }
-    mock_adc[0] = 4095; step_to(mock_ms + 300);
-    check("Toe-down lands exactly on 127", last_cc() == 127, NULL, NULL); log_buf[0] = 0;
-    mock_adc[0] = 0; step_to(mock_ms + 300);
-    check("Heel-down lands exactly on 0", last_cc() == 0, NULL, NULL); log_buf[0] = 0;
+    // Rev 1.0 has VREF on the pots' left terminal: fully right is 0 V, fully left is VREF.
+    for (int p = 0; p < 2; p++) {
+        const int ch = ADC_CH(p), ctl = EXPRESSION[p].cc; char name[64];
+        mock_adc[ch] = 0; step_to(mock_ms + 300);
+        snprintf(name, sizeof name, "Knob %d fully right (0 V) lands on 127", p + 1);
+        check(name, last_cc_of(ctl) == 127, NULL, NULL); log_buf[0] = 0;
+        mock_adc[ch] = 4095; step_to(mock_ms + 300);
+        snprintf(name, sizeof name, "Knob %d fully left (VREF) lands on 0", p + 1);
+        check(name, last_cc_of(ctl) == 0, NULL, NULL); log_buf[0] = 0;
+    }
+
+    // User LED: lit while the host is there, one wink per message
+    led_init(); step_to(mock_ms + 200);
+    check("LED pin is an output, lit while mounted", mock_pin_out[LED_GPIO] && mock_pin_level[LED_GPIO], NULL, NULL);
+    t0 = mock_ms; mock_pin_low[SW(0)] = true; step_to(t0 + 200); mock_pin_low[SW(0)] = false; step_to(t0 + 202);
+    { bool dark = !mock_pin_level[LED_GPIO]; step_to(t0 + 202 + LED_WINK_MS);
+      check("LED winks off for a message, then back on", dark && mock_pin_level[LED_GPIO], NULL, NULL); }
+    { int lit = 0, dark = 0;                                // a knob on the move sends a CC every few ms
+      for (int i = 0; i < 400; i++) { mock_adc[CH1] = 500 + i * 8; step_to(mock_ms + 1); if (mock_pin_level[LED_GPIO]) lit++; else dark++; }
+      char g[48]; snprintf(g, sizeof g, "lit %d ms, dark %d ms", lit, dark);
+      check("LED flickers while a knob streams", lit > 100 && dark > 100, g, NULL); }
+    mock_mounted = false; step_to(mock_ms + 100);
+    check("LED off with no host", !mock_pin_level[LED_GPIO], NULL, NULL);
+    mock_mounted = true; step_to(mock_ms + 300); log_buf[0] = 0; ui_log[0] = 0;
 
     // Host unplugged
     mock_mounted = false; ui_log[0] = 0;
     mock_pin_low[SW(1)] = true; step_to(mock_ms + 50); mock_pin_low[SW(1)] = false; step_to(mock_ms + 50);
-    mock_adc[0] = 3000; step_to(mock_ms + 200);
+    mock_adc[CH1] = 3000; step_to(mock_ms + 200);
     expect("Unplugged host: nothing sent", "");
     check("Screen told the press was NOT sent", strcmp(ui_log, "sw1:unsent ") == 0, ui_log, "sw1:unsent ");
-    check("Screen still tracks pedal with no host", ui_exp[0] == expected_cc(3000), NULL, NULL);
+    check("Screen still tracks knob with no host", ui_exp[0] == expected_cc(3000), NULL, NULL);
     mock_mounted = true; expression_resync(); step_to(mock_ms + 10);
     snprintf(w, sizeof w, "CC%d=%d CC%d=%d ", EXPRESSION[0].cc, expected_cc(3000),
-             EXPRESSION[1].cc, expected_cc_p(1, mock_adc[EXPRESSION[1].gpio - ADC_BASE_PIN]));
-    expect("Re-mount pushes both pedal positions", w);
+             EXPRESSION[1].cc, expected_cc_p(1, mock_adc[CH2]));
+    expect("Re-mount pushes both knob positions", w);
 
-    // ---- Second expression pedal: its own ADC channel, its own CC ----
-    { const int cc1 = EXPRESSION[0].cc, cc2 = EXPRESSION[1].cc, ch2 = EXPRESSION[1].gpio - ADC_BASE_PIN;
+    // ---- Second knob: its own ADC channel, its own CC ----
+    { const int cc1 = EXPRESSION[0].cc, cc2 = EXPRESSION[1].cc, ch2 = CH2;
       char g[128];
       mock_adc[ch2] = 2100; step_to(mock_ms + 300);
-      snprintf(g, sizeof g, "EXP 2 final %d (want %d), EXP 1 last %d (want none)",
+      snprintf(g, sizeof g, "Knob 2 final %d (want %d), Knob 1 last %d (want none)",
                last_cc_of(cc2), expected_cc_p(1, 2100), last_cc_of(cc1));
-      check("EXP 2 sends its own CC, EXP 1 stays quiet",
+      check("Knob 2 sends its own CC, Knob 1 stays quiet",
             last_cc_of(cc2) == expected_cc_p(1, 2100) && last_cc_of(cc1) < 0, g, NULL); log_buf[0] = 0;
-      mock_adc[0] = 1000; step_to(mock_ms + 300);
-      snprintf(g, sizeof g, "EXP 1 final %d (want %d), EXP 2 last %d (want none)",
+      mock_adc[CH1] = 1000; step_to(mock_ms + 300);
+      snprintf(g, sizeof g, "Knob 1 final %d (want %d), Knob 2 last %d (want none)",
                last_cc_of(cc1), expected_cc(1000), last_cc_of(cc2));
-      check("EXP 1 sends only its own CC",
+      check("Knob 1 sends only its own CC",
             last_cc_of(cc1) == expected_cc(1000) && last_cc_of(cc2) < 0, g, NULL); log_buf[0] = 0;
       snprintf(g, sizeof g, "screen %d / %d (want %d / %d)", ui_exp[0], ui_exp[1], expected_cc(1000), expected_cc_p(1, 2100));
       check("Screen tracks each pedal separately",
             ui_exp[0] == expected_cc(1000) && ui_exp[1] == expected_cc_p(1, 2100), g, NULL);
       for (int i = 0; i < 100; i++) { mock_adc[ch2] = (i & 1) ? 2200 : 2000; step_to(mock_ms + 4); }
-      expect("EXP 2 noise flicker -> no CCs", "");
+      expect("Knob 2 noise flicker -> no CCs", "");
       mock_adc[ch2] = 2100; step_to(mock_ms + 300); log_buf[0] = 0; }
 
-    // ---- Calibration flow (power-up combo: last two switches) ----
-    // One pass: EXP 1 heel/toe, then EXP 2 heel/toe. PREV skips the pedal on screen.
-    const int P = SW(PREV), N = SW(NEXT), CH2 = EXPRESSION[1].gpio - ADC_BASE_PIN;
+    // ---- Calibration flow (power-up combo: last two buttons) ----
+    // One pass: Knob 1 heel/toe, then Knob 2 heel/toe. PREV skips the knob on screen.
+    const int P = SW(PREV), N = SW(NEXT);
     const char *want_both = "E1:HEEL E1:TOE E1:SAVED E2:HEEL E2:TOE E2:SAVED ";
     const cue_t both[] = {
         RELEASE(100, P), RELEASE(100, N),                   // let go of the combo
-        PEDAL(300, 0, 312),     TAP(500, N),                 // EXP 1: heel down, NEXT
-        PEDAL(800, 0, 3890),    TAP(1100, N),                // EXP 1: toe down, NEXT -> saved
-        PEDAL(3000, CH2, 420),  TAP(3200, N),                // EXP 2: heel down, NEXT
-        PEDAL(3500, CH2, 3700), TAP(3800, N),                // EXP 2: toe down, NEXT -> saved
+        KNOB(300, CH1, 312),     TAP(500, N),                 // Knob 1: heel down, NEXT
+        KNOB(800, CH1, 3890),    TAP(1100, N),                // Knob 1: toe down, NEXT -> saved
+        KNOB(3000, CH2, 420),  TAP(3200, N),                // Knob 2: heel down, NEXT
+        KNOB(3500, CH2, 3700), TAP(3800, N),                // Knob 2: toe down, NEXT -> saved
     };
     run_cal_script(both, sizeof both / sizeof both[0]);
-    check("Setup: EXP 1 then EXP 2, HEEL -> TOE -> SAVED", strcmp(cal_log, want_both) == 0, cal_log, want_both);
-    snprintf(w, sizeof w, "EXP 1 %u/%u, EXP 2 %u/%u, writes %d",
+    check("Setup: Knob 1 then Knob 2, HEEL -> TOE -> SAVED", strcmp(cal_log, want_both) == 0, cal_log, want_both);
+    snprintf(w, sizeof w, "Knob 1 %u/%u, Knob 2 %u/%u, writes %d",
              flash_heel[0], flash_toe[0], flash_heel[1], flash_toe[1], flash_writes);
-    check("Setup: each pedal's heel/toe saved once", flash_heel[0] == 312 && flash_toe[0] == 3890 &&
+    check("Setup: each knob's heel/toe saved once", flash_heel[0] == 312 && flash_toe[0] == 3890 &&
           flash_heel[1] == 420 && flash_toe[1] == 3700 && flash_writes == 2, w, NULL);
-    check_range("EXP 1 calibrated: heel=0, toe=127, mid exact", 0, 312, 3890);
-    check_range("EXP 2 calibrated: heel=0, toe=127, mid exact", 1, 420, 3700);
+    check_range("Knob 1 calibrated: heel=0, toe=127, mid exact", 0, 312, 3890);
+    check_range("Knob 2 calibrated: heel=0, toe=127, mid exact", 1, 420, 3700);
 
     const char *want_rev = "E1:HEEL E1:TOE E1:SAVED E2:HEEL E2:SKIP ";
     const cue_t reversed[] = {
         RELEASE(100, P), RELEASE(100, N),
-        PEDAL(300, 0, 3950), TAP(500, N),                    // this pedal's heel reads HIGH
-        PEDAL(800, 0, 150),  TAP(1100, N),
-        TAP(3200, P),                                        // skip EXP 2
+        KNOB(300, CH1, 3950), TAP(500, N),                    // this knob's heel reads HIGH
+        KNOB(800, CH1, 150),  TAP(1100, N),
+        TAP(3200, P),                                        // skip Knob 2
     };
     run_cal_script(reversed, sizeof reversed / sizeof reversed[0]);
-    check("Setup: PREV skips EXP 2", strcmp(cal_log, want_rev) == 0, cal_log, want_rev);
-    snprintf(w, sizeof w, "EXP 2 %u/%u, writes %d", flash_heel[1], flash_toe[1], flash_writes);
-    check("...EXP 2's saved setup untouched", flash_heel[1] == 420 && flash_toe[1] == 3700 && flash_writes == 3, w, NULL);
-    check_range("Reversed-wiring pedal: heel still reads 0", 0, 3950, 150);
-    check_range("...skipped EXP 2 still uses its setup", 1, 420, 3700);
+    check("Setup: PREV skips Knob 2", strcmp(cal_log, want_rev) == 0, cal_log, want_rev);
+    snprintf(w, sizeof w, "Knob 2 %u/%u, writes %d", flash_heel[1], flash_toe[1], flash_writes);
+    check("...Knob 2's saved setup untouched", flash_heel[1] == 420 && flash_toe[1] == 3700 && flash_writes == 3, w, NULL);
+    check_range("Reversed-wiring knob: heel still reads 0", 0, 3950, 150);
+    check_range("...skipped Knob 2 still uses its setup", 1, 420, 3700);
 
     const char *want_only2 = "E1:HEEL E1:SKIP E2:HEEL E2:TOE E2:SAVED ";
     const cue_t only2[] = {
         RELEASE(100, P), RELEASE(100, N),
-        TAP(300, P),                                         // skip EXP 1
-        PEDAL(1800, CH2, 3600), TAP(2000, N),                // EXP 2, wired backwards this time
-        PEDAL(2300, CH2, 500),  TAP(2600, N),
+        TAP(300, P),                                         // skip Knob 1
+        KNOB(1800, CH2, 3600), TAP(2000, N),                // Knob 2, wired backwards this time
+        KNOB(2300, CH2, 500),  TAP(2600, N),
     };
     run_cal_script(only2, sizeof only2 / sizeof only2[0]);
-    check("Setup: skip EXP 1, set up EXP 2 only", strcmp(cal_log, want_only2) == 0, cal_log, want_only2);
-    snprintf(w, sizeof w, "EXP 1 %u/%u, EXP 2 %u/%u", flash_heel[0], flash_toe[0], flash_heel[1], flash_toe[1]);
-    check("...EXP 1 untouched, EXP 2 saved", flash_heel[0] == 3950 && flash_toe[0] == 150 &&
+    check("Setup: skip Knob 1, set up Knob 2 only", strcmp(cal_log, want_only2) == 0, cal_log, want_only2);
+    snprintf(w, sizeof w, "Knob 1 %u/%u, Knob 2 %u/%u", flash_heel[0], flash_toe[0], flash_heel[1], flash_toe[1]);
+    check("...Knob 1 untouched, Knob 2 saved", flash_heel[0] == 3950 && flash_toe[0] == 150 &&
           flash_heel[1] == 3600 && flash_toe[1] == 500, w, NULL);
-    check_range("...reversed EXP 2: heel still reads 0", 1, 3600, 500);
+    check_range("...reversed Knob 2: heel still reads 0", 1, 3600, 500);
 
     int writes_before = flash_writes;
     const char *want_bad = "E1:HEEL E1:TOE E1:BAD E1:HEEL E1:SKIP E2:HEEL E2:SKIP ";
     const cue_t bad_then_skip[] = {
         RELEASE(100, P), RELEASE(100, N),
-        PEDAL(300, 0, 1000), TAP(500, N),
-        PEDAL(800, 0, 1100), TAP(1100, N),                   // only 100 counts of travel
-        TAP(4000, P),                                        // skip EXP 1
-        TAP(6000, P),                                        // skip EXP 2
+        KNOB(300, CH1, 1000), TAP(500, N),
+        KNOB(800, CH1, 1100), TAP(1100, N),                   // only 100 counts of travel
+        TAP(4000, P),                                        // skip Knob 1
+        TAP(6000, P),                                        // skip Knob 2
     };
     run_cal_script(bad_then_skip, sizeof bad_then_skip / sizeof bad_then_skip[0]);
     check("Tiny sweep -> TOO LITTLE TRAVEL, retry, skip", strcmp(cal_log, want_bad) == 0, cal_log, want_bad);
     check("...and nothing written to flash", flash_writes == writes_before, NULL, NULL);
 
-    // Saved calibration is picked up at boot, per pedal
+    // Saved calibration is picked up at boot, per knob
     flash_valid[0] = flash_valid[1] = true;
     flash_heel[0] = 500;  flash_toe[0] = 3500;
-    flash_heel[1] = 3800; flash_toe[1] = 300;                // EXP 2 wired backwards
-    expression_init(); expression_resync(); log_buf[0] = 0;   // init resets each pedal, then loads flash
-    mock_adc[0] = 2000; mock_adc[CH2] = 1200; step_to(mock_ms + 300);
+    flash_heel[1] = 3800; flash_toe[1] = 300;                // Knob 2 wired backwards
+    expression_init(); expression_resync(); log_buf[0] = 0;   // init resets each knob, then loads flash
+    mock_adc[CH1] = 2000; mock_adc[CH2] = 1200; step_to(mock_ms + 300);
     { int m1 = 3000 / 50, want1 = expected_cc_for(2000, 500 + m1, 3500 - m1, false);
       int m2 = 3500 / 50, want2 = expected_cc_for(1200, 300 + m2, 3800 - m2, true);
       int got1 = last_cc(), got2 = last_cc_of(EXPRESSION[1].cc); char g[64];
-      snprintf(g, sizeof g, "EXP 1 %d (want %d), EXP 2 %d (want %d)", got1, want1, got2, want2);
-      check("Saved calibration loaded at boot, per pedal", got1 == want1 && got2 == want2, g, NULL); }
+      snprintf(g, sizeof g, "Knob 1 %d (want %d), Knob 2 %d (want %d)", got1, want1, got2, want2);
+      check("Saved calibration loaded at boot, per knob", got1 == want1 && got2 == want2, g, NULL); }
 
     printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "ALL PASS", fails, fails == 1 ? "" : "s");
     return fails != 0;

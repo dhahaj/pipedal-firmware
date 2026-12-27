@@ -1,5 +1,6 @@
-// PiPedal Stomp - 8-switch + 2-expression-pedal USB-MIDI foot controller
-// Target: Waveshare RP2350-LCD-0.96, bare pico-sdk + TinyUSB. No Arduino.
+// PiPedal Stomp - 8-button + 2-knob USB-MIDI controller
+// Target: PiPedal Stomp Box PCB Rev 1.0 (Waveshare RP2350-LCD-0.96), bare
+// pico-sdk + TinyUSB. No Arduino.
 //
 // Core 0: USB, footswitches, expression, MIDI (this file). Never waits on the display.
 // Core 1: the 160x80 status screen (ui.c), fed through a lock-protected queue.
@@ -46,6 +47,34 @@ static inline uint32_t now_ms(void) {
 }
 
 //--------------------------------------------------------------------+
+// User LED
+//--------------------------------------------------------------------+
+#if LED_GPIO >= 0
+static uint32_t led_wink_at;
+
+static void led_init(void) {
+    gpio_init(LED_GPIO);
+    gpio_put(LED_GPIO, 0);
+    gpio_set_dir(LED_GPIO, GPIO_OUT);
+}
+
+// One message = one wink. While a knob streams CCs the winks are spaced out, so
+// the LED flickers instead of just going dark.
+static void led_activity(void) {
+    uint32_t now = now_ms();
+    if ((now - led_wink_at) >= 2 * LED_WINK_MS) led_wink_at = now;
+}
+
+static void led_service(uint32_t now, bool mounted) {
+    gpio_put(LED_GPIO, mounted && (now - led_wink_at) >= LED_WINK_MS);
+}
+#else
+static void led_init(void) {}
+static void led_activity(void) {}
+static void led_service(uint32_t now, bool mounted) { (void)now; (void)mounted; }
+#endif
+
+//--------------------------------------------------------------------+
 // MIDI out
 //--------------------------------------------------------------------+
 #define CH ((MIDI_CHANNEL - 1) & 0x0F)
@@ -55,6 +84,7 @@ static bool midi_send(uint8_t status, uint8_t d1, uint8_t d2) {
     const uint8_t msg[3] = { status, d1, d2 };
     tud_midi_stream_write(MIDI_CABLE, msg, sizeof(msg));
     ui_midi_activity();
+    led_activity();
     return true;
 }
 
@@ -140,13 +170,14 @@ static void switches_service(uint32_t now) {
 }
 
 //--------------------------------------------------------------------+
-// Expression pedals (one row of EXPRESSION[] each)
+// Knobs (one row of EXPRESSION[] each). "Heel" is the end that sends 0 (knob
+// fully left) and "toe" the end that sends 127 (fully right).
 //--------------------------------------------------------------------+
 #if EXP_ENABLED
 #define NEXP (sizeof(EXPRESSION) / sizeof(EXPRESSION[0]))
-_Static_assert(NEXP <= UI_MAX_EXP && NEXP <= SETTINGS_EXP_SLOTS, "room for 2 expression pedals");
+_Static_assert(NEXP <= UI_MAX_EXP && NEXP <= SETTINGS_EXP_SLOTS, "room for 2 knobs");
 
-#define CAL_MIN_SPAN 400                         // counts; less than this isn't a real pedal sweep
+#define CAL_MIN_SPAN 400                         // counts; less than this isn't a real sweep
 
 typedef struct {
     float    filt;
@@ -167,16 +198,20 @@ static uint16_t exp_read_raw(size_t p) {
     return (uint16_t)(acc / EXP_OVERSAMPLE);
 }
 
+// Use lo..hi as 0..127, whichever of the two ends is the heel.
+static void exp_set_range(size_t p, int heel, int toe, int margin) {
+    exp_state_t *e = &exp_st[p];
+    e->lo = (heel < toe ? heel : toe) + margin;
+    e->hi = (heel < toe ? toe : heel) - margin;
+    e->inv = (heel > toe) ^ EXPRESSION[p].invert;   // heel always reads 0 unless `invert`
+}
+
 // Map a measured heel/toe pair onto 0..127, either direction, pulling the
 // ends in by 2% so both extremes are always reachable.
 static void exp_apply_cal(size_t p, int heel, int toe) {
-    exp_state_t *e = &exp_st[p];
-    int lo = heel < toe ? heel : toe, hi = heel < toe ? toe : heel;
-    int margin = (hi - lo) / 50;
+    int margin = abs(toe - heel) / 50;
     if (margin < 8) margin = 8;
-    e->lo = lo + margin;
-    e->hi = hi - margin;
-    e->inv = (heel > toe) ^ EXPRESSION[p].invert;   // heel always reads 0 unless `invert`
+    exp_set_range(p, heel, toe, margin);
 }
 
 static void expression_init(void) {
@@ -184,8 +219,8 @@ static void expression_init(void) {
     for (size_t p = 0; p < NEXP; p++) {
         exp_state_t *e = &exp_st[p];
         adc_gpio_init(EXPRESSION[p].gpio);       // disables digital input + pulls (E9-safe)
-        *e = (exp_state_t){ .last = -1, .cand = -1, .lo = EXP_MIN, .hi = EXP_MAX,
-                            .inv = EXPRESSION[p].invert };
+        *e = (exp_state_t){ .last = -1, .cand = -1 };
+        exp_set_range(p, EXP_RAW_LEFT, EXP_RAW_RIGHT, 0);
         uint16_t heel, toe;
         if (settings_load_exp((int)p, &heel, &toe)) exp_apply_cal(p, heel, toe);
         e->filt = (float)exp_read_raw(p);
@@ -207,13 +242,13 @@ static void expression_update(size_t p, uint32_t now) {
     int v = ((raw - e->lo) * 127 + span / 2) / span;   // rounded
     if (e->inv) v = 127 - v;
 
-    ui_set_expression((int)p, v);                // screen tracks the pedal even with no host
+    ui_set_expression((int)p, v);                // screen tracks the knob even with no host
     if (v != e->cand) { e->cand = v; e->cand_since = now; }
 
     // Send when: first/resync, a real move (>= 2 steps), an endpoint, or a
     // 1-step change that has held steady for EXP_SETTLE_MS. Noise flickers
     // between two values and never settles, so it stays filtered, but a
-    // pedal at rest always reports its true position.
+    // knob at rest always reports its true position.
     bool endpoint = (v == 0 || v == 127) && v != e->last;
     bool settled  = v != e->last && (now - e->cand_since) >= EXP_SETTLE_MS;
     if (e->last < 0 || abs(v - e->last) >= 2 || endpoint || settled) {
@@ -286,10 +321,13 @@ static void cal_hold_screen(size_t p, cal_step_t step, int heel, int toe, uint32
     for (uint32_t t = 0; t < ms; t += 20) { cal_show(p, step, cal_read(p), heel, toe); sleep_ms(20); }
 }
 
-// Guided two-point calibration of pedal p. PREV skips it, keeping whatever
+// Guided two-point calibration of knob p. PREV skips it, keeping whatever
 // setup it already had.
-static void calibrate_pedal(size_t p) {
-    const size_t PREV = NSW - 2, NEXT = NSW - 1;
+static void calibrate_knob(size_t p) {
+    // The last two buttons run the setup. Go by role, not position, so the ones
+    // labelled NEXT and PREV do what the screen says in either order.
+    const bool next_first = SWITCHES[NSW - 2].role == ROLE_NEXT || SWITCHES[NSW - 1].role == ROLE_PREV;
+    const size_t NEXT = next_first ? NSW - 2 : NSW - 1, PREV = next_first ? NSW - 1 : NSW - 2;
     int heel = -1, toe = -1;
     cal_step_t step = CAL_HEEL;
 
@@ -326,10 +364,10 @@ static void calibrate_pedal(size_t p) {
     }
 }
 
-// Every pedal in turn, in one pass. Runs before USB and before core 1 starts,
+// Every knob in turn, in one pass. Runs before USB and before core 1 starts,
 // so the flash writes can't collide with anything executing from flash.
 static void run_calibration(void) {
-    for (size_t p = 0; p < NEXP; p++) calibrate_pedal(p);
+    for (size_t p = 0; p < NEXP; p++) calibrate_knob(p);
 }
 #endif
 
@@ -344,13 +382,14 @@ static void check_calib_combo(void) {
 //--------------------------------------------------------------------+
 int main(void) {
     stdio_init_all();                            // UART0 only (USB stdio is disabled in CMake)
+    led_init();
     switches_init();
 #if DISPLAY_ENABLED
     lcd_init();                                  // ~270 ms, blank until the first frame
 #endif
     expression_init();                           // loads saved calibration
-    check_bootsel_combo();                       // first + last switch: UF2 bootloader
-    check_calib_combo();                         // last two switches: expression setup
+    check_bootsel_combo();                       // first + last button: UF2 bootloader
+    check_calib_combo();                         // last two buttons: knob setup
     expression_resync();
 #if DISPLAY_ENABLED
     ui_start();                                  // core 1 owns the display from here on
@@ -371,8 +410,8 @@ int main(void) {
         uint32_t now = now_ms();
         bool mounted = tud_midi_mounted();
         if (mounted != was_mounted) {
-            // Pi just (re)enumerated us: push the pedal position so PiPedal
-            // isn't left guessing until the next time the pedal moves.
+            // Pi just (re)enumerated us: push the knob positions so PiPedal
+            // isn't left guessing until the next time one moves.
             if (mounted) expression_resync();
             ui_set_mounted(mounted);
             LOG("host %s\n", mounted ? "mounted" : "gone");
@@ -382,5 +421,6 @@ int main(void) {
         switches_service(now);
         expression_service(now);
         midi_drain_rx();
+        led_service(now, mounted);
     }
 }

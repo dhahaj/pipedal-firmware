@@ -51,11 +51,12 @@ int main(void) {
     s.mounted = false; s.last_sw = 0; s.last_held = false; s.last_sent = false; s.flash = 0; s.snap = -1;
                                                           ui_draw_main(&s); dump("07_not_sent");
 
-    ui_draw_calib(0, CAL_HEEL, 61, -1, -1);               dump("10_cal_heel");
-    ui_draw_calib(0, CAL_TOE, 3876, 61, -1);              dump("11_cal_toe");
-    ui_draw_calib(0, CAL_SAVED, 4011, 61, 4011);          dump("12_cal_saved");
-    ui_draw_calib(0, CAL_BAD_RANGE, 12, 10, 14);          dump("13_cal_bad");
-    ui_draw_calib(1, CAL_HEEL, 3988, -1, -1);             dump("14_cal2_heel");
+    // Raw counts as on the Rev 1.0 PCB: high at full left, low at full right.
+    ui_draw_calib(0, CAL_HEEL, 4034, -1, -1);             dump("10_cal_heel");
+    ui_draw_calib(0, CAL_TOE, 219, 4034, -1);             dump("11_cal_toe");
+    ui_draw_calib(0, CAL_SAVED, 84, 4034, 84);            dump("12_cal_saved");
+    ui_draw_calib(0, CAL_BAD_RANGE, 4083, 4085, 4081);     dump("13_cal_bad");
+    ui_draw_calib(1, CAL_HEEL, 107, -1, -1);              dump("14_cal2_heel");
     ui_draw_calib(1, CAL_SKIPPED, 7, -1, -1);             dump("15_cal2_skipped");
     ui_draw_bootsel();                                    dump("20_bootsel");
     puts("ok");
