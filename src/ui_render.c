@@ -4,9 +4,9 @@
 //  | o PIPEDAL                              o MIDI  |  status bar
 //  | SNAPSHOT 3                                     |  caption
 //  |              C R U N C H                       |  big label
-//  | EXP [=============--------------]          97  |  expression (one pedal)
+//  | EXP [=============--------------]          97  |  knob position (one knob)
 //  | 1 [=======----]  97   2 [==---------]  24     |  ...or two, side by side
-//  | [1] [2] [3] [4] [5] [6] [<] [>]                |  one tile per footswitch
+//  | [1] [2] [3] [4] [5] [6] [>] [<]                |  one tile per button, in board order
 //  +------------------------------------------------+
 
 #include <stdio.h>
@@ -141,7 +141,7 @@ static void draw_action(const ui_state_t *s) {
 }
 
 #if EXP_ENABLED
-// One pedal's meter between x0 and x1: label, bar, then the value right-aligned
+// One knob's meter between x0 and x1: label, bar, then the value right-aligned
 // with `gap` px clear of the bar.
 static void draw_exp_meter(int x0, int x1, const char *label, int exp, int gap) {
     const int y = 53, bh = 6, base = 59;
@@ -159,7 +159,7 @@ static void draw_exp_meter(int x0, int x1, const char *label, int exp, int gap) 
 
 static void draw_expression(const ui_state_t *s) {
 #if EXP_ENABLED
-    if (NEXP == 1) {                                   // one pedal: full width
+    if (NEXP == 1) {                                   // one knob: full width
         draw_exp_meter(0, GFX_W, "EXP", s->exp[0], 9);
         return;
     }
@@ -217,20 +217,20 @@ void ui_draw_calib(int pedal, cal_step_t step, int raw, int heel, int toe) {
     char buf[32];
     gfx_clear(C_BG);
     gfx_fill_rect(0, 0, GFX_W, 11, C_BANK);
-    if (NEXP > 1) snprintf(buf, sizeof(buf), "EXPRESSION %d SETUP", pedal + 1);
-    else          snprintf(buf, sizeof(buf), "EXPRESSION SETUP");
+    if (NEXP > 1) snprintf(buf, sizeof(buf), "KNOB %d SETUP", pedal + 1);
+    else          snprintf(buf, sizeof(buf), "KNOB SETUP");
     gfx_text(&font_small, 4, 8, buf, C_BLACK);
 
-    // With two pedals PREV moves on to the next one, so it "skips" this one.
+    // With two knobs PREV moves on to the next one, so it "skips" this one.
     const char *prev_hint = NEXP > 1 ? "PREV = skip" : "PREV = cancel";
     switch (step) {
     case CAL_HEEL:
-        gfx_text(&font_label, 4, 25, "1/2 HEEL DOWN", C_TEXT);
+        gfx_text(&font_label, 4, 25, "1/2 FULL LEFT", C_TEXT);
         gfx_text(&font_small, 4, 37, "then tap NEXT", C_DIM);
         gfx_text(&font_small, 4, 47, prev_hint, C_DIM);
         break;
     case CAL_TOE:
-        gfx_text(&font_label, 4, 25, "2/2 TOE DOWN", C_TEXT);
+        gfx_text(&font_label, 4, 25, "2/2 FULL RIGHT", C_TEXT);
         gfx_text(&font_small, 4, 37, "then tap NEXT", C_DIM);
         gfx_text(&font_small, 4, 47, prev_hint, C_DIM);
         break;
@@ -241,7 +241,7 @@ void ui_draw_calib(int pedal, cal_step_t step, int raw, int heel, int toe) {
     case CAL_BAD_RANGE:
         gfx_text(&font_label, 4, 25, "TOO LITTLE", C_RED);
         gfx_text(&font_label, 4, 37, "TRAVEL", C_RED);
-        gfx_text(&font_small, 4, 47, "pedal plugged in?", C_DIM);
+        gfx_text(&font_small, 4, 47, "turn it end to end", C_DIM);
         break;
     case CAL_SAVE_FAILED:
         gfx_text(&font_label, 4, 25, "SAVE FAILED", C_RED);
@@ -259,7 +259,7 @@ void ui_draw_calib(int pedal, cal_step_t step, int raw, int heel, int toe) {
     gfx_text_right(&font_small, GFX_W - 4, 21, "RAW", C_DIM);
     gfx_text_right(&font_med, GFX_W - 4, 44, buf, C_TEXT);
 
-    // Raw position bar (0..4095) with captured heel/toe markers.
+    // Raw position bar (0..4095) with captured left/right end markers.
     const int bx = 4, by = 55, bw = GFX_W - 8, bh = 6;
     gfx_fill_rect(bx, by, bw, bh, C_FAINT);
     gfx_fill_rect(bx, by, (raw * bw + 2047) / 4095, bh, C_EXP);
@@ -269,9 +269,9 @@ void ui_draw_calib(int pedal, cal_step_t step, int raw, int heel, int toe) {
     char h[12] = "----", t[12] = "----";
     if (heel >= 0) snprintf(h, sizeof(h), "%d", heel);
     if (toe >= 0)  snprintf(t, sizeof(t), "%d", toe);
-    int x = gfx_text(&font_small, 4, 76, "HEEL ", C_PRESET);
+    int x = gfx_text(&font_small, 4, 76, "LEFT ", C_PRESET);
     x = gfx_text(&font_small, x, 76, h, C_TEXT);
-    x = gfx_text(&font_small, x + 10, 76, "TOE ", C_BANK);
+    x = gfx_text(&font_small, x + 10, 76, "RIGHT ", C_BANK);
     gfx_text(&font_small, x, 76, t, C_TEXT);
 }
 
